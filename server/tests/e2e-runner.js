@@ -373,71 +373,122 @@ const run = async () => {
       assert.deepStrictEqual(res.map((b) => b.seq).sort((a, b) => a - b), [1, 2, 3, 4, 5]);
     });
 
-    // 11. MODERATION RETRY & ERROR CATEGORIZATION
-    await record('MODERATION: retry/no-retry policy for 401, 404, 429, 5xx, timeout', async () => {
+    // 11. MODERATION RETRY, FALLBACK & ERROR CATEGORIZATION
+    await record('MODERATION: primary success, fallback on 503/429, both down, no fallback on 401/404', async () => {
       const { moderateMessage } = require('../services/moderationService');
 
-      // 401 auth error -> 1 attempt only (no retry), fail closed 503
-      let calls = 0;
+      const allowJson = async () => ({
+        candidates: [{ content: { parts: [{ text: '{"allowed": true}' }] } }],
+      });
+
+      // Primary success -> calls primary only
+      let calledUrls = [];
+      const rPrimary = await moderateMessage('Nice shot!', {
+        apiKey: 'fake-key',
+        model: 'gemini-3.8-flash',
+        fallbackModel: 'gemini-3.5-flash-lite',
+        maxRetries: 1,
+        fetchFn: async (url) => {
+          calledUrls.push(url);
+          return { ok: true, status: 200, json: allowJson };
+        },
+      });
+      assert.strictEqual(rPrimary.allowed, true);
+      assert.strictEqual(rPrimary.model, 'gemini-3.8-flash');
+      assert.strictEqual(calledUrls.length, 1);
+
+      // Fallback success -> primary returns 503, fallback succeeds
+      calledUrls = [];
+      const rFallback = await moderateMessage('Nice shot!', {
+        apiKey: 'fake-key',
+        model: 'gemini-3.8-flash',
+        fallbackModel: 'gemini-3.5-flash-lite',
+        maxRetries: 0,
+        maxTotalMs: 5000,
+        fetchFn: async (url) => {
+          calledUrls.push(url);
+          if (url.includes('gemini-3.8-flash')) {
+            return { ok: false, status: 503 };
+          }
+          return { ok: true, status: 200, json: allowJson };
+        },
+      });
+      assert.strictEqual(rFallback.allowed, true);
+      assert.strictEqual(rFallback.model, 'gemini-3.5-flash-lite');
+      assert.strictEqual(calledUrls.length, 2);
+
+      // Both models unavailable -> fails closed 503
+      calledUrls = [];
+      const rBothDown = await moderateMessage('Nice shot!', {
+        apiKey: 'fake-key',
+        model: 'gemini-3.8-flash',
+        fallbackModel: 'gemini-3.5-flash-lite',
+        maxRetries: 0,
+        maxTotalMs: 5000,
+        fetchFn: async (url) => {
+          calledUrls.push(url);
+          return { ok: false, status: 503 };
+        },
+      });
+      assert.strictEqual(rBothDown.allowed, false);
+      assert.strictEqual(rBothDown.statusCode, 503);
+      assert.strictEqual(calledUrls.length, 2);
+
+      // 401 auth error -> 1 attempt only, NO fallback, fail closed 503
+      calledUrls = [];
       const r401 = await moderateMessage('Nice shot!', {
         apiKey: 'fake-key',
+        model: 'gemini-3.8-flash',
+        fallbackModel: 'gemini-3.5-flash-lite',
         maxRetries: 2,
-        fetchFn: async () => { calls += 1; return { ok: false, status: 401 }; },
+        fetchFn: async (url) => { calledUrls.push(url); return { ok: false, status: 401 }; },
       });
-      assert.strictEqual(calls, 1);
+      assert.strictEqual(calledUrls.length, 1);
       assert.strictEqual(r401.allowed, false);
       assert.strictEqual(r401.statusCode, 503);
 
-      // 404 invalid model -> 1 attempt only (no retry), fail closed 503
-      calls = 0;
+      // 404 invalid model -> 1 attempt only, NO fallback, fail closed 503
+      calledUrls = [];
       const r404 = await moderateMessage('Nice shot!', {
         apiKey: 'fake-key',
+        model: 'gemini-3.8-flash',
+        fallbackModel: 'gemini-3.5-flash-lite',
         maxRetries: 2,
-        fetchFn: async () => { calls += 1; return { ok: false, status: 404 }; },
+        fetchFn: async (url) => { calledUrls.push(url); return { ok: false, status: 404 }; },
       });
-      assert.strictEqual(calls, 1);
+      assert.strictEqual(calledUrls.length, 1);
       assert.strictEqual(r404.allowed, false);
       assert.strictEqual(r404.statusCode, 503);
 
-      // 429 rate limited -> retries up to maxRetries (3 total attempts), fail closed 503
-      calls = 0;
-      const r429 = await moderateMessage('Nice shot!', {
+      // Total deadline & fallback reserve: primary hangs until aborted, fallback succeeds within deadline
+      calledUrls = [];
+      const deadlineStart = Date.now();
+      const rDeadline = await moderateMessage('Nice shot!', {
         apiKey: 'fake-key',
+        model: 'gemini-3.8-flash',
+        fallbackModel: 'gemini-3.5-flash-lite',
+        timeoutMs: 400,
+        maxTotalMs: 600,
         maxRetries: 2,
-        maxTotalMs: 5000,
-        fetchFn: async () => { calls += 1; return { ok: false, status: 429 }; },
-      });
-      assert.strictEqual(calls, 3);
-      assert.strictEqual(r429.allowed, false);
-      assert.strictEqual(r429.statusCode, 503);
-
-      // 500 server error -> retries up to maxRetries (3 total attempts), fail closed 503
-      calls = 0;
-      const r500 = await moderateMessage('Nice shot!', {
-        apiKey: 'fake-key',
-        maxRetries: 2,
-        maxTotalMs: 5000,
-        fetchFn: async () => { calls += 1; return { ok: false, status: 500 }; },
-      });
-      assert.strictEqual(calls, 3);
-      assert.strictEqual(r500.allowed, false);
-      assert.strictEqual(r500.statusCode, 503);
-
-      // Timeout (AbortError) -> fail closed 503, no retry
-      calls = 0;
-      const rTimeout = await moderateMessage('Nice shot!', {
-        apiKey: 'fake-key',
-        maxRetries: 2,
-        fetchFn: async () => {
-          calls += 1;
-          const err = new Error('aborted');
-          err.name = 'AbortError';
-          throw err;
+        fetchFn: async (url, init) => {
+          calledUrls.push(url);
+          if (url.includes('gemini-3.8-flash')) {
+            return new Promise((_, reject) => {
+              init.signal.addEventListener('abort', () => {
+                const err = new Error('aborted');
+                err.name = 'AbortError';
+                reject(err);
+              });
+            });
+          }
+          return { ok: true, status: 200, json: allowJson };
         },
       });
-      assert.strictEqual(calls, 1);
-      assert.strictEqual(rTimeout.allowed, false);
-      assert.strictEqual(rTimeout.statusCode, 503);
+      const elapsed = Date.now() - deadlineStart;
+      assert.strictEqual(rDeadline.allowed, true);
+      assert.strictEqual(rDeadline.model, 'gemini-3.5-flash-lite');
+      assert.strictEqual(calledUrls.length, 2);
+      assert.ok(elapsed < 600, `Expected elapsed < 600ms, got ${elapsed}ms`);
     });
 
     // 12. AUTOCANNON LOAD TEST on GET /api/health

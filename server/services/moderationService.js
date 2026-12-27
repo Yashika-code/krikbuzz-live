@@ -1,4 +1,5 @@
 const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
+const DEFAULT_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 const DEFAULT_TIMEOUT_MS = 4000;
 const MAX_RETRIES = 2;
 const BASE_BACKOFF_MS = 250;
@@ -89,6 +90,10 @@ const parseGeminiModerationResponse = (rawText) => {
 const moderateMessage = async (text, options = {}) => {
   const apiKey = options.apiKey !== undefined ? options.apiKey : process.env.GEMINI_API_KEY;
   const model = options.model || process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
+  const fallbackModel =
+    options.fallbackModel !== undefined
+      ? options.fallbackModel
+      : process.env.GEMINI_FALLBACK_MODEL || DEFAULT_FALLBACK_MODEL;
   const timeoutMs = options.timeoutMs || Number(process.env.GEMINI_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS;
   const fetchFn = options.fetchFn || globalThis.fetch;
 
@@ -110,7 +115,8 @@ const moderateMessage = async (text, options = {}) => {
     };
   }
 
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  const modelsToTry =
+    fallbackModel && fallbackModel !== model ? [model, fallbackModel] : [model];
   const maxRetries = options.maxRetries !== undefined ? options.maxRetries : MAX_RETRIES;
   const maxTotalMs = options.maxTotalMs !== undefined ? options.maxTotalMs : MAX_TOTAL_DURATION_MS;
   const deadline = Date.now() + maxTotalMs;
@@ -153,42 +159,132 @@ const moderateMessage = async (text, options = {}) => {
     };
   };
 
-  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
-    const remainingMs = deadline - Date.now();
-    if (remainingMs <= 0) {
-      logModerationFailure({ category: 'timeout', latencyMs: maxTotalMs, attempt, model });
-      return fallbackReject();
-    }
+  for (let mIdx = 0; mIdx < modelsToTry.length; mIdx += 1) {
+    const activeModel = modelsToTry[mIdx];
+    const usedFallback = mIdx > 0;
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(activeModel)}:generateContent`;
+    let shouldTryNextModel = false;
 
-    const attemptTimeoutMs = Math.min(timeoutMs, remainingMs);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), attemptTimeoutMs);
-    const attemptStart = Date.now();
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        logModerationFailure({ category: 'timeout', latencyMs: maxTotalMs, attempt, model: activeModel });
+        return fallbackReject();
+      }
 
-    try {
-      const response = await fetchFn(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey,
-        },
-        signal: controller.signal,
-        body: requestBody,
-      });
+      const hasNextModel = mIdx < modelsToTry.length - 1;
+      const attemptTimeoutMs = hasNextModel
+        ? Math.min(timeoutMs, Math.max(500, Math.floor(remainingMs / 2)))
+        : Math.min(timeoutMs, remainingMs);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), attemptTimeoutMs);
+      const attemptStart = Date.now();
 
-      const latencyMs = Date.now() - attemptStart;
-
-      if (!response.ok) {
-        const { category, retryable } = classifyHttpError(response.status);
-        logModerationFailure({
-          category,
-          status: response.status,
-          latencyMs,
-          attempt: attempt + 1,
-          model,
+      try {
+        const response = await fetchFn(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
+          },
+          signal: controller.signal,
+          body: requestBody,
         });
 
-        if (retryable && attempt < maxRetries) {
+        const latencyMs = Date.now() - attemptStart;
+
+        if (!response.ok) {
+          const { category, retryable } = classifyHttpError(response.status);
+          logModerationFailure({
+            category,
+            status: response.status,
+            latencyMs,
+            attempt: attempt + 1,
+            model: activeModel,
+          });
+
+          if (!retryable) {
+            return fallbackReject();
+          }
+
+          // Primary 503 (high demand) -> fall back immediately instead of retrying primary
+          if (response.status === 503 && hasNextModel) {
+            shouldTryNextModel = true;
+            break;
+          }
+
+          if (attempt < maxRetries) {
+            const delay = computeBackoffMs(attempt);
+            if (Date.now() + delay < deadline) {
+              await sleep(delay);
+              continue;
+            }
+          }
+
+          shouldTryNextModel = true;
+          break;
+        }
+
+        const data = await response.json();
+        const candidateText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+        const decision = parseGeminiModerationResponse(candidateText);
+
+        if (!decision) {
+          logModerationFailure({
+            category: 'invalid_response',
+            status: response.status,
+            latencyMs,
+            attempt: attempt + 1,
+            model: activeModel,
+          });
+          shouldTryNextModel = true;
+          break;
+        }
+
+        console.log(
+          JSON.stringify({
+            event: 'moderation_success',
+            model: activeModel,
+            usedFallback,
+            latencyMs,
+            attempt: attempt + 1,
+          })
+        );
+
+        if (!decision.allowed) {
+          return {
+            allowed: false,
+            statusCode: 422,
+            reason: 'Message rejected: violates community guidelines',
+            source: 'gemini',
+            model: activeModel,
+          };
+        }
+
+        return {
+          allowed: true,
+          source: 'gemini',
+          model: activeModel,
+        };
+      } catch (err) {
+        const latencyMs = Date.now() - attemptStart;
+        const isTimeout = err && err.name === 'AbortError';
+        const category = isTimeout ? 'timeout' : 'network_error';
+
+        logModerationFailure({
+          category,
+          status: null,
+          latencyMs,
+          attempt: attempt + 1,
+          model: activeModel,
+        });
+
+        if (isTimeout) {
+          shouldTryNextModel = true;
+          break;
+        }
+
+        if (attempt < maxRetries) {
           const delay = computeBackoffMs(attempt);
           if (Date.now() + delay < deadline) {
             await sleep(delay);
@@ -196,61 +292,15 @@ const moderateMessage = async (text, options = {}) => {
           }
         }
 
-        return fallbackReject();
+        shouldTryNextModel = true;
+        break;
+      } finally {
+        clearTimeout(timer);
       }
+    }
 
-      const data = await response.json();
-      const candidateText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-      const decision = parseGeminiModerationResponse(candidateText);
-
-      if (!decision) {
-        logModerationFailure({
-          category: 'invalid_response',
-          status: response.status,
-          latencyMs,
-          attempt: attempt + 1,
-          model,
-        });
-        return fallbackReject();
-      }
-
-      if (!decision.allowed) {
-        return {
-          allowed: false,
-          statusCode: 422,
-          reason: 'Message rejected: violates community guidelines',
-          source: 'gemini',
-        };
-      }
-
-      return {
-        allowed: true,
-        source: 'gemini',
-      };
-    } catch (err) {
-      const latencyMs = Date.now() - attemptStart;
-      const isTimeout = err && err.name === 'AbortError';
-      const category = isTimeout ? 'timeout' : 'network_error';
-
-      logModerationFailure({
-        category,
-        status: null,
-        latencyMs,
-        attempt: attempt + 1,
-        model,
-      });
-
-      if (!isTimeout && attempt < maxRetries) {
-        const delay = computeBackoffMs(attempt);
-        if (Date.now() + delay < deadline) {
-          await sleep(delay);
-          continue;
-        }
-      }
-
+    if (!shouldTryNextModel) {
       return fallbackReject();
-    } finally {
-      clearTimeout(timer);
     }
   }
 
