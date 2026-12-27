@@ -373,7 +373,77 @@ const run = async () => {
       assert.deepStrictEqual(res.map((b) => b.seq).sort((a, b) => a - b), [1, 2, 3, 4, 5]);
     });
 
-    // 11. MODERATION RETRY, FALLBACK & ERROR CATEGORIZATION
+    // 11. DEMO MATCH RESET & WEBSOCKET RECOVERY
+    await clearTestDB();
+    await record('DEMO RESET: completed reset, live/upcoming preserved, chat kept, WS recovers', async () => {
+      const Chat = require('../models/Chat');
+      const { ensureDemoMatch, DEMO_MATCH_ID } = require('../services/simulator');
+
+      const realUser = await User.create({ name: 'Real Fan', email: 'real@test.com', password: 'password123', role: 'fan' });
+      await Match.create({
+        _id: 'real-match-1',
+        title: 'Real Match',
+        teamA: 'England',
+        teamB: 'NZ',
+        oversLimit: 20,
+        status: 'completed',
+      });
+      await Ball.create({
+        matchId: 'real-match-1', seq: 1, innings: 1, over: 0, ball: 1, batsman: 'A', bowler: 'B', runs: 4, totalRuns: 4, commentary: '4',
+      });
+
+      // Seed completed demo match with ball, prediction, and chat
+      const demo = await ensureDemoMatch();
+      assert.strictEqual(demo._id, DEMO_MATCH_ID);
+      assert.strictEqual(demo.status, 'live');
+      await Ball.create({
+        matchId: DEMO_MATCH_ID, seq: 1, innings: 1, over: 0, ball: 1, batsman: 'R. Sharma', bowler: 'P. Cummins', runs: 6, totalRuns: 6, commentary: '6',
+      });
+      await Prediction.create({
+        userId: realUser._id, matchId: DEMO_MATCH_ID, innings: 1, over: 1, bucket: '6-10',
+      });
+      await Chat.create({
+        matchId: DEMO_MATCH_ID, userId: realUser._id, username: 'Real Fan', text: 'Keep this message!',
+      });
+
+      // Live match must NOT be reset on repeated ensureDemoMatch()
+      await ensureDemoMatch();
+      assert.strictEqual(await Ball.countDocuments({ matchId: DEMO_MATCH_ID }), 1);
+      assert.strictEqual(await Prediction.countDocuments({ matchId: DEMO_MATCH_ID }), 1);
+
+      // Upcoming match must NOT be reset
+      await Match.updateOne({ _id: DEMO_MATCH_ID }, { $set: { status: 'upcoming' } });
+      await ensureDemoMatch();
+      assert.strictEqual((await Match.findById(DEMO_MATCH_ID)).status, 'upcoming');
+      assert.strictEqual(await Ball.countDocuments({ matchId: DEMO_MATCH_ID }), 1);
+
+      // Connect WS client holding lastSeq=1 before reset
+      const wsClient = await connectClient(port, DEMO_MATCH_ID, 0);
+      await waitForBalls(wsClient.messages, 1);
+
+      // Mark demo completed -> reset must clean demo balls & predictions, keep chat & real match
+      await Match.updateOne({ _id: DEMO_MATCH_ID }, { $set: { status: 'completed' } });
+      await Promise.all([ensureDemoMatch(), ensureDemoMatch()]);
+
+      assert.strictEqual((await Match.findById(DEMO_MATCH_ID)).status, 'live');
+      assert.strictEqual(await Ball.countDocuments({ matchId: DEMO_MATCH_ID }), 0);
+      assert.strictEqual(await Prediction.countDocuments({ matchId: DEMO_MATCH_ID }), 0);
+      assert.strictEqual(await Chat.countDocuments({ matchId: DEMO_MATCH_ID }), 1);
+      // Real match & user untouched
+      assert.strictEqual((await Match.findById('real-match-1')).status, 'completed');
+      assert.strictEqual(await Ball.countDocuments({ matchId: 'real-match-1' }), 1);
+      assert.strictEqual(await User.countDocuments({ email: 'real@test.com' }), 1);
+
+      // Open WS client should have received reset event and now receive fresh seq=1
+      const freshBall = await generateNextBall(DEMO_MATCH_ID);
+      assert.strictEqual(freshBall.seq, 1);
+      await new Promise((r) => setTimeout(r, 80));
+      assert.ok(wsClient.messages.some((m) => m.payload.type === 'reset'));
+      assert.ok(wsClient.messages.some((m) => m.payload.type === 'ball' && m.payload.seq === 1));
+      wsClient.ws.close();
+    });
+
+    // 12. MODERATION RETRY, FALLBACK & ERROR CATEGORIZATION
     await record('MODERATION: primary success, fallback on 503/429, both down, no fallback on 401/404', async () => {
       const { moderateMessage } = require('../services/moderationService');
 

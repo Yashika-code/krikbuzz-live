@@ -85,6 +85,24 @@ const broadcastLeaderboard = (matchId, leaderboard, meta = {}) => {
   }
 };
 
+const broadcastReset = (matchId) => {
+  const bucket = subscriptions.get(matchId);
+  if (!bucket || bucket.size === 0) return;
+
+  const message = JSON.stringify({
+    type: 'reset',
+    matchId,
+  });
+
+  for (const client of bucket) {
+    client.lastSentSeq = 0;
+    client.replayBuffer.length = 0;
+    if (client.ws.readyState === WebSocket.OPEN) {
+      client.ws.send(message);
+    }
+  }
+};
+
 const broadcastChat = (matchId, chatMessage) => {
   const bucket = subscriptions.get(matchId);
   if (!bucket || bucket.size === 0) return;
@@ -201,8 +219,21 @@ const initMatchWebSocket = (server, options = {}) => {
         return;
       }
 
-      // 3. Fetch and send missed persisted balls in ascending seq order
-      const missedBalls = await fetchMissedBalls(matchId, since);
+      // 3. Fetch and send missed persisted balls in ascending seq order.
+      // If client holds a stale `since` from before a demo match reset,
+      // notify the client to reset and replay from seq 1.
+      let missedBalls = await fetchMissedBalls(matchId, since);
+      if (since > 0 && missedBalls.length === 0) {
+        const allFromStart = await fetchMissedBalls(matchId, 0);
+        const latestSeq = allFromStart.length > 0 ? allFromStart[allFromStart.length - 1].seq : 0;
+        if (latestSeq < since) {
+          client.lastSentSeq = 0;
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'reset', matchId }));
+          }
+          missedBalls = allFromStart;
+        }
+      }
       if (ws.readyState !== WebSocket.OPEN) {
         removeClient(matchId, client);
         return;
@@ -245,6 +276,7 @@ module.exports = {
   broadcastBall,
   broadcastLeaderboard,
   broadcastChat,
+  broadcastReset,
   getSubscriptionCount,
   getWss: () => wssInstance,
 };

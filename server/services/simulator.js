@@ -1,11 +1,16 @@
 const Match = require('../models/Match');
 const Ball = require('../models/Ball');
+const Prediction = require('../models/Prediction');
 const { calculateInningsStats } = require('../utils/scoreCalculator');
 const {
   generateCommentary,
   generateAndPersistAICommentary,
 } = require('./commentaryServices');
-const { broadcastBall, broadcastLeaderboard } = require('../sockets/matchSocket');
+const {
+  broadcastBall,
+  broadcastLeaderboard,
+  broadcastReset,
+} = require('../sockets/matchSocket');
 const {
   scoreOverPredictions,
   getMatchLeaderboard,
@@ -78,12 +83,33 @@ const pickOutcome = () => {
 };
 
 const ensureDemoMatch = async () => {
-  const match = await Match.findByIdAndUpdate(
-    DEMO_MATCH_ID,
-    { $setOnInsert: DEFAULT_DEMO_MATCH },
-    { upsert: true, new: true, setDefaultsOnInsert: true }
-  );
-  return match;
+  return withMatchLock(DEMO_MATCH_ID, async () => {
+    const match = await Match.findByIdAndUpdate(
+      DEMO_MATCH_ID,
+      { $setOnInsert: DEFAULT_DEMO_MATCH },
+      { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
+    );
+
+    // Only reset when the existing match is strictly the completed demo match.
+    // Preserve active ('live') and 'upcoming' matches untouched.
+    if (match._id === DEMO_MATCH_ID && match.status === 'completed') {
+      await Ball.deleteMany({ matchId: DEMO_MATCH_ID });
+      await Prediction.deleteMany({ matchId: DEMO_MATCH_ID });
+
+      const { _id, ...resetFields } = DEFAULT_DEMO_MATCH;
+      const resetMatch = await Match.findOneAndUpdate(
+        { _id: DEMO_MATCH_ID, status: 'completed' },
+        { $set: { ...resetFields, status: 'live' } },
+        { returnDocument: 'after' }
+      );
+
+      broadcastReset(DEMO_MATCH_ID);
+      console.log(`Demo match "${DEMO_MATCH_ID}" was completed and has been reset to live.`);
+      return resetMatch || match;
+    }
+
+    return match;
+  });
 };
 
 const withMatchLock = async (matchId, fn) => {

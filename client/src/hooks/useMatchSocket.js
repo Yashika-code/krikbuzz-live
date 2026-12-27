@@ -84,7 +84,13 @@ export const useMatchSocket = (matchId) => {
           return;
         }
 
-        if (payload.type === 'ball') {
+        if (payload.type === 'reset') {
+          seenSeqsRef.current.clear();
+          lastSeqRef.current = 0;
+          setLastSeq(0);
+          setBalls([]);
+          setLeaderboard(null);
+        } else if (payload.type === 'ball') {
           const seq = payload.seq;
           if (typeof seq !== 'number' || seenSeqsRef.current.has(seq)) return;
 
