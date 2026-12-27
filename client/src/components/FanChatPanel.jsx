@@ -32,6 +32,8 @@ export const FanChatPanel = ({ matchId, messages }) => {
         setError(`Rate limit reached: ${msg}`);
       } else if (status === 422) {
         setError(`Moderated: ${msg}`);
+      } else if (status === 503) {
+        setError('Moderation is temporarily unavailable. Please try again in a moment.');
       } else {
         setError(msg);
       }

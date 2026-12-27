@@ -1,5 +1,38 @@
 const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
 const DEFAULT_TIMEOUT_MS = 4000;
+const MAX_RETRIES = 2;
+const BASE_BACKOFF_MS = 250;
+const MAX_BACKOFF_MS = 1000;
+const MAX_TOTAL_DURATION_MS = 7000;
+
+const classifyHttpError = (status) => {
+  if (status === 429) return { category: 'rate_limited', retryable: true };
+  if (status === 401 || status === 403) return { category: 'auth_error', retryable: false };
+  if (status === 404) return { category: 'model_not_found', retryable: false };
+  if (status >= 500) return { category: 'server_error', retryable: true };
+  return { category: 'bad_request', retryable: false };
+};
+
+const computeBackoffMs = (attempt) => {
+  const exp = Math.min(BASE_BACKOFF_MS * Math.pow(2, attempt), MAX_BACKOFF_MS);
+  const jitter = Math.floor(Math.random() * 150);
+  return exp + jitter;
+};
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const logModerationFailure = ({ category, status = null, latencyMs, attempt, model }) => {
+  console.warn(
+    JSON.stringify({
+      event: 'moderation_failure',
+      category,
+      status,
+      latencyMs,
+      attempt,
+      model,
+    })
+  );
+};
 
 // Basic fallback blocklist used only when Gemini is unavailable or unconfigured.
 // Safe fail-closed behavior: if AI service fails, obvious abusive content is rejected
@@ -78,94 +111,32 @@ const moderateMessage = async (text, options = {}) => {
   }
 
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-
-  try {
-    const response = await fetchFn(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey,
-      },
-      signal: controller.signal,
-      body: JSON.stringify({
-        contents: [
+  const maxRetries = options.maxRetries !== undefined ? options.maxRetries : MAX_RETRIES;
+  const maxTotalMs = options.maxTotalMs !== undefined ? options.maxTotalMs : MAX_TOTAL_DURATION_MS;
+  const deadline = Date.now() + maxTotalMs;
+  const requestBody = JSON.stringify({
+    contents: [
+      {
+        role: 'user',
+        parts: [
           {
-            role: 'user',
-            parts: [
-              {
-                text:
-                  'You are a strict content moderation classifier for a live cricket fan chat. ' +
-                  'Evaluate the following message for abuse, profanity, hate speech, harassment, threats, spam, or disallowed content. ' +
-                  'Friendly sports banter and cheering are allowed. ' +
-                  'Respond ONLY with JSON in this exact format: {"allowed": true} or {"allowed": false, "reason": "short generic category"}.\n\n' +
-                  `Message: ${JSON.stringify(text)}`,
-              },
-            ],
+            text:
+              'You are a strict content moderation classifier for a live cricket fan chat. ' +
+              'Evaluate the following message for abuse, profanity, hate speech, harassment, threats, spam, or disallowed content. ' +
+              'Friendly sports banter and cheering are allowed. ' +
+              'Respond ONLY with JSON in this exact format: {"allowed": true} or {"allowed": false, "reason": "short generic category"}.\n\n' +
+              `Message: ${JSON.stringify(text)}`,
           },
         ],
-        generationConfig: {
-          temperature: 0,
-          maxOutputTokens: 64,
-        },
-      }),
-    });
+      },
+    ],
+    generationConfig: {
+      temperature: 0,
+      maxOutputTokens: 64,
+    },
+  });
 
-    if (!response.ok) {
-      if (checkFallbackBlocklist(text)) {
-        return {
-          allowed: false,
-          statusCode: 422,
-          reason: 'Message rejected by moderation policy',
-          source: 'fallback',
-        };
-      }
-      return {
-        allowed: false,
-        statusCode: 503,
-        reason: 'Moderation service is temporarily unavailable. Please try again.',
-        source: 'fallback',
-      };
-    }
-
-    const data = await response.json();
-    const candidateText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    const decision = parseGeminiModerationResponse(candidateText);
-
-    if (!decision) {
-      // Unparseable model output -> fail closed safely
-      if (checkFallbackBlocklist(text)) {
-        return {
-          allowed: false,
-          statusCode: 422,
-          reason: 'Message rejected by moderation policy',
-          source: 'fallback',
-        };
-      }
-      return {
-        allowed: false,
-        statusCode: 503,
-        reason: 'Moderation check could not be completed. Please try again.',
-        source: 'fallback',
-      };
-    }
-
-    if (!decision.allowed) {
-      return {
-        allowed: false,
-        statusCode: 422,
-        reason: 'Message rejected: violates community guidelines',
-        source: 'gemini',
-      };
-    }
-
-    return {
-      allowed: true,
-      source: 'gemini',
-    };
-  } catch (err) {
-    // Handles AbortError (timeout), network errors, JSON parse failures
+  const fallbackReject = () => {
     if (checkFallbackBlocklist(text)) {
       return {
         allowed: false,
@@ -177,12 +148,113 @@ const moderateMessage = async (text, options = {}) => {
     return {
       allowed: false,
       statusCode: 503,
-      reason: 'Moderation service timed out or is unavailable. Please try again.',
+      reason: 'Moderation service is temporarily unavailable. Please try again.',
       source: 'fallback',
     };
-  } finally {
-    clearTimeout(timer);
+  };
+
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      logModerationFailure({ category: 'timeout', latencyMs: maxTotalMs, attempt, model });
+      return fallbackReject();
+    }
+
+    const attemptTimeoutMs = Math.min(timeoutMs, remainingMs);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), attemptTimeoutMs);
+    const attemptStart = Date.now();
+
+    try {
+      const response = await fetchFn(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        signal: controller.signal,
+        body: requestBody,
+      });
+
+      const latencyMs = Date.now() - attemptStart;
+
+      if (!response.ok) {
+        const { category, retryable } = classifyHttpError(response.status);
+        logModerationFailure({
+          category,
+          status: response.status,
+          latencyMs,
+          attempt: attempt + 1,
+          model,
+        });
+
+        if (retryable && attempt < maxRetries) {
+          const delay = computeBackoffMs(attempt);
+          if (Date.now() + delay < deadline) {
+            await sleep(delay);
+            continue;
+          }
+        }
+
+        return fallbackReject();
+      }
+
+      const data = await response.json();
+      const candidateText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      const decision = parseGeminiModerationResponse(candidateText);
+
+      if (!decision) {
+        logModerationFailure({
+          category: 'invalid_response',
+          status: response.status,
+          latencyMs,
+          attempt: attempt + 1,
+          model,
+        });
+        return fallbackReject();
+      }
+
+      if (!decision.allowed) {
+        return {
+          allowed: false,
+          statusCode: 422,
+          reason: 'Message rejected: violates community guidelines',
+          source: 'gemini',
+        };
+      }
+
+      return {
+        allowed: true,
+        source: 'gemini',
+      };
+    } catch (err) {
+      const latencyMs = Date.now() - attemptStart;
+      const isTimeout = err && err.name === 'AbortError';
+      const category = isTimeout ? 'timeout' : 'network_error';
+
+      logModerationFailure({
+        category,
+        status: null,
+        latencyMs,
+        attempt: attempt + 1,
+        model,
+      });
+
+      if (!isTimeout && attempt < maxRetries) {
+        const delay = computeBackoffMs(attempt);
+        if (Date.now() + delay < deadline) {
+          await sleep(delay);
+          continue;
+        }
+      }
+
+      return fallbackReject();
+    } finally {
+      clearTimeout(timer);
+    }
   }
+
+  return fallbackReject();
 };
 
 module.exports = {

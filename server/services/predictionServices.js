@@ -1,5 +1,5 @@
 const Prediction = require('../models/Prediction');
-const { ALLOWED_BUCKETS } = require('../models/Prediction');
+const ALLOWED_BUCKETS = Prediction.ALLOWED_BUCKETS || ['0-5', '6-10', '11+'];
 const Ball = require('../models/Ball');
 const Match = require('../models/Match');
 const User = require('../models/User');
@@ -10,21 +10,12 @@ const BUCKET_INDEX = {
   '11+': 2,
 };
 
-/**
- * Determine the scoring bucket for a given over's total runs.
- */
 const getBucketForRuns = (runs) => {
   if (runs <= 5) return '0-5';
   if (runs <= 10) return '6-10';
   return '11+';
 };
 
-/**
- * Compute points earned for a predicted bucket against an actual bucket.
- * - Exact bucket: 10 points
- * - Adjacent bucket: 3 points
- * - Incorrect bucket: 0 points
- */
 const calculatePoints = (predictedBucket, actualBucket) => {
   const predictedIdx = BUCKET_INDEX[predictedBucket];
   const actualIdx = BUCKET_INDEX[actualBucket];
@@ -39,11 +30,6 @@ const calculatePoints = (predictedBucket, actualBucket) => {
   return 0;
 };
 
-/**
- * Check whether the specified over in the given innings has already started.
- * An over has started if at least one ball document exists for
- * (matchId, innings, over >= targetOver), or if a later innings has started.
- */
 const hasOverStarted = async (matchId, innings, over) => {
   const existingBall = await Ball.exists({
     matchId,
@@ -55,12 +41,6 @@ const hasOverStarted = async (matchId, innings, over) => {
   return Boolean(existingBall);
 };
 
-/**
- * Submit a prediction for a specific match, innings, and over.
- * Uses the compound unique index on (userId, matchId, innings, over)
- * and checks whether the over has started both before and after insert
- * to prevent late submissions during simultaneous over transitions.
- */
 const submitPrediction = async ({ userId, matchId, innings, over, bucket }) => {
   if (!ALLOWED_BUCKETS.includes(bucket)) {
     const error = new Error(
@@ -103,7 +83,6 @@ const submitPrediction = async ({ userId, matchId, innings, over, bucket }) => {
     throw error;
   }
 
-  // First lock check before attempting database insert
   const alreadyStarted = await hasOverStarted(matchId, innings, over);
   if (alreadyStarted) {
     const error = new Error(
@@ -133,8 +112,6 @@ const submitPrediction = async ({ userId, matchId, innings, over, bucket }) => {
     throw err;
   }
 
-  // Re-check after insert to eliminate the TOCTOU window during an over transition.
-  // If a ball for this over (or later) landed concurrently, roll back the prediction.
   const startedDuringInsert = await hasOverStarted(matchId, innings, over);
   if (startedDuringInsert) {
     await Prediction.deleteOne({ _id: prediction._id });
@@ -148,16 +125,10 @@ const submitPrediction = async ({ userId, matchId, innings, over, bucket }) => {
   return prediction;
 };
 
-/**
- * Score all unscored predictions for a completed over.
- * Uses conditional atomic updates (`scored: false`) so concurrent or repeated
- * scoring runs never double-score a prediction.
- */
 const scoreOverPredictions = async (matchId, innings, over) => {
   const overBalls = await Ball.find({ matchId, innings, over }).lean();
   const legalBallsCount = overBalls.filter((b) => b.isLegal).length;
 
-  // Do not score until the over is completed (6 legal deliveries)
   if (legalBallsCount < 6) {
     return { scoredCount: 0, actualRuns: null, actualBucket: null, skipped: true };
   }
@@ -182,7 +153,6 @@ const scoreOverPredictions = async (matchId, innings, over) => {
   for (const pred of unscoredPredictions) {
     const points = calculatePoints(pred.bucket, actualBucket);
 
-    // Conditional update guarantees idempotency if scoring runs concurrently
     const updated = await Prediction.findOneAndUpdate(
       { _id: pred._id, scored: false },
       {
@@ -194,7 +164,7 @@ const scoreOverPredictions = async (matchId, innings, over) => {
           scoredAt,
         },
       },
-      { new: true }
+      { returnDocument: 'after' }
     );
 
     if (updated) {
@@ -205,11 +175,6 @@ const scoreOverPredictions = async (matchId, innings, over) => {
   return { scoredCount, actualRuns, actualBucket, skipped: false };
 };
 
-/**
- * Build the live leaderboard for a match ranked by total points.
- * Ties are handled consistently using standard competition ranking (1, 2, 2, 4)
- * with deterministic secondary sorting by exactHits desc, totalScored asc, userId asc.
- */
 const getMatchLeaderboard = async (matchId) => {
   const aggregated = await Prediction.aggregate([
     {

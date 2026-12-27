@@ -132,6 +132,7 @@ const run = async () => {
       const me = await request(app).get('/api/auth/me').set('Authorization', `Bearer ${res.body.token}`);
       assert.strictEqual(me.status, 200);
       assert.strictEqual(me.body.user.role, 'fan');
+      assert.strictEqual(me.headers['cache-control'], 'no-store');
 
       const fanAdmin = await request(app).get('/api/auth/admin-check').set('Authorization', `Bearer ${res.body.token}`);
       assert.strictEqual(fanAdmin.status, 403);
@@ -196,7 +197,11 @@ const run = async () => {
         request(app).post(`/api/matches/${MATCH_ID}/predictions`).set('Authorization', `Bearer ${fan1}`).send({ innings: 1, over: 0, bucket: '6-10' }),
         request(app).post(`/api/matches/${MATCH_ID}/predictions`).set('Authorization', `Bearer ${fan1}`).send({ innings: 1, over: 0, bucket: '6-10' }),
       ]);
-      assert.deepStrictEqual(simultaneous.map((r) => r.status).sort(), [201, 409, 409]);
+      const statuses = simultaneous.map((r) => r.status).sort();
+      if (JSON.stringify(statuses) !== JSON.stringify([201, 409, 409])) {
+        console.error('  [DIAG] simultaneous prediction bodies:', simultaneous.map((r) => ({ status: r.status, message: r.body?.message })));
+      }
+      assert.deepStrictEqual(statuses, [201, 409, 409]);
 
       const pred2 = await request(app).post(`/api/matches/${MATCH_ID}/predictions`).set('Authorization', `Bearer ${fan2}`).send({ innings: 1, over: 0, bucket: '0-5' });
       assert.strictEqual(pred2.status, 201);
@@ -368,7 +373,74 @@ const run = async () => {
       assert.deepStrictEqual(res.map((b) => b.seq).sort((a, b) => a - b), [1, 2, 3, 4, 5]);
     });
 
-    // 11. AUTOCANNON LOAD TEST on GET /api/health
+    // 11. MODERATION RETRY & ERROR CATEGORIZATION
+    await record('MODERATION: retry/no-retry policy for 401, 404, 429, 5xx, timeout', async () => {
+      const { moderateMessage } = require('../services/moderationService');
+
+      // 401 auth error -> 1 attempt only (no retry), fail closed 503
+      let calls = 0;
+      const r401 = await moderateMessage('Nice shot!', {
+        apiKey: 'fake-key',
+        maxRetries: 2,
+        fetchFn: async () => { calls += 1; return { ok: false, status: 401 }; },
+      });
+      assert.strictEqual(calls, 1);
+      assert.strictEqual(r401.allowed, false);
+      assert.strictEqual(r401.statusCode, 503);
+
+      // 404 invalid model -> 1 attempt only (no retry), fail closed 503
+      calls = 0;
+      const r404 = await moderateMessage('Nice shot!', {
+        apiKey: 'fake-key',
+        maxRetries: 2,
+        fetchFn: async () => { calls += 1; return { ok: false, status: 404 }; },
+      });
+      assert.strictEqual(calls, 1);
+      assert.strictEqual(r404.allowed, false);
+      assert.strictEqual(r404.statusCode, 503);
+
+      // 429 rate limited -> retries up to maxRetries (3 total attempts), fail closed 503
+      calls = 0;
+      const r429 = await moderateMessage('Nice shot!', {
+        apiKey: 'fake-key',
+        maxRetries: 2,
+        maxTotalMs: 5000,
+        fetchFn: async () => { calls += 1; return { ok: false, status: 429 }; },
+      });
+      assert.strictEqual(calls, 3);
+      assert.strictEqual(r429.allowed, false);
+      assert.strictEqual(r429.statusCode, 503);
+
+      // 500 server error -> retries up to maxRetries (3 total attempts), fail closed 503
+      calls = 0;
+      const r500 = await moderateMessage('Nice shot!', {
+        apiKey: 'fake-key',
+        maxRetries: 2,
+        maxTotalMs: 5000,
+        fetchFn: async () => { calls += 1; return { ok: false, status: 500 }; },
+      });
+      assert.strictEqual(calls, 3);
+      assert.strictEqual(r500.allowed, false);
+      assert.strictEqual(r500.statusCode, 503);
+
+      // Timeout (AbortError) -> fail closed 503, no retry
+      calls = 0;
+      const rTimeout = await moderateMessage('Nice shot!', {
+        apiKey: 'fake-key',
+        maxRetries: 2,
+        fetchFn: async () => {
+          calls += 1;
+          const err = new Error('aborted');
+          err.name = 'AbortError';
+          throw err;
+        },
+      });
+      assert.strictEqual(calls, 1);
+      assert.strictEqual(rTimeout.allowed, false);
+      assert.strictEqual(rTimeout.statusCode, 503);
+    });
+
+    // 12. AUTOCANNON LOAD TEST on GET /api/health
     await record('LOAD TEST: autocannon on GET /api/health (20 connections, 3s)', async () => {
       const stats = await autocannon({
         url: `http://127.0.0.1:${port}/api/health`,

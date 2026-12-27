@@ -107,6 +107,7 @@ const login = async (req, res, next) => {
 // @route   GET /api/auth/me
 // @access  Private
 const getMe = async (req, res) => {
+  res.set('Cache-Control', 'no-store');
   return res.status(200).json({
     user: formatUserResponse(req.user),
   });
